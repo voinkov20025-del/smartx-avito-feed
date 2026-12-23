@@ -1,0 +1,95 @@
+name: Publish Apple Market Avito feeds
+
+on:
+  push:
+    branches: [apple-market-avito]
+    paths: [.github/workflows/apple-market-avito-publish.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch and verify the source feeds
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/apple-market" apm/i
+          for name in feed1.xml feed2.xml; do
+            curl -fsS --compressed --retry 2 --max-time 120 \
+              "https://apple-market-avito-feeds.lacujer086.chatgpt.site/$name" \
+              -o "$RUNNER_TEMP/apple-market/$name"
+          done
+          cd "$RUNNER_TEMP/apple-market"
+          sha256sum -c <<'CHECKSUM'
+          e06864918eb8747bc213dc7d9f7fc5b473f547a2b63166fa2107a49054da032c  feed1.xml
+          65cabb5d59c18c4b67ac56dbe0af33d7557a1625dbd31fea89cf55dad9499494  feed2.xml
+          CHECKSUM
+
+      - name: Mirror the original photos and update their links
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import re
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from urllib.request import urlopen
+
+          old_directory = Path(os.environ["RUNNER_TEMP"]) / "apple-market"
+          new_directory = Path("apm")
+          names = ("feed1.xml", "feed2.xml")
+          files = {name: (old_directory / name).read_bytes() for name in names}
+          image = re.compile(rb'(<Image url=")([^"]+)(")')
+          urls = sorted({match[2] for data in files.values() for match in image.finditer(data)})
+          assert len(urls) == 93
+          root = b"https://raw.githubusercontent.com/voinkov20025-del/smartx-avito-feed/apple-market-avito/apm/"
+          relative_paths = {url: f"i/{index:02}.png" for index, url in enumerate(urls, 1)}
+          new_urls = {url: root + path.encode() for url, path in relative_paths.items()}
+
+          def mirror(url):
+              source = url.decode()
+              parsed = urlsplit(source)
+              assert parsed.scheme == "https"
+              assert parsed.hostname == "apple-market-avito-photos.lacujer086.chatgpt.site"
+              with urlopen(source, timeout=30) as response:
+                  assert response.status == 200 and response.headers.get_content_type() == "image/png"
+                  content = response.read(25_000_001)
+              assert len(content) <= 25_000_000 and content.startswith(b"\x89PNG\r\n\x1a\n")
+              (new_directory / relative_paths[url]).write_bytes(content)
+              return f"{Path(parsed.path).name} {hashlib.sha256(content).hexdigest()}\n"
+
+          with ThreadPoolExecutor(max_workers=8) as pool:
+              checksums = "".join(sorted(pool.map(mirror, urls)))
+          assert hashlib.sha256(checksums.encode()).hexdigest() == "d5b619e2cb6be12f5e23017b7e5e333828d0906ee6b3fcfb1a50f5cea083e11d"
+
+          reverse = {value: key for key, value in new_urls.items()}
+          for name, count in zip(names, (24840, 24918)):
+              source = files[name]
+              updated, found = image.subn(lambda m: m[1] + new_urls[m[2]] + m[3], source)
+              assert found == count * 6 and updated.count(b"<Ad>") == count
+              assert len(updated) < 100_000_000
+              assert image.sub(lambda m: m[1] + reverse[m[2]] + m[3], updated) == source
+              (new_directory / name).write_bytes(updated)
+              print(name, count, len(updated))
+          PY
+
+      - name: Publish Apple Market files on the dedicated branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- apm
+          if ! git diff --cached --quiet; then
+            git commit -m "Serve Apple Market XML and photos"
+            git push origin HEAD:apple-market-avito
+          fi
