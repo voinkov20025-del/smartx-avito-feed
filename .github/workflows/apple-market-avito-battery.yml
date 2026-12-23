@@ -1,0 +1,87 @@
+name: Set Apple Market battery health
+
+on:
+  push:
+    branches: [apple-market-avito]
+    paths: [.github/workflows/apple-market-avito-battery.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set Akb to 100 and validate every advertisement
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - apm apm <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          import sys
+          import xml.etree.ElementTree as ET
+
+
+          EXPECTED = {
+              "feed1.xml": (24840, "8456cfc98943fec96687c52bdd03c3f12aa12ad23faf901cd6abb1dfb1cdde3b"),
+              "feed2.xml": (24918, "401dc566179bf1bfba3b531d782b0da6ad5f2a367b97c468de66568560d9a7b0"),
+          }
+          VALUE = b"<Akb>100</Akb>"
+          ANCHOR = b"</BoxSealed>"
+
+
+          def verify_ids(path, count):
+              ids = set()
+              for _, ad in ET.iterparse(path, events=("end",)):
+                  if ad.tag != "Ad":
+                      continue
+                  assert [node.text for node in ad.findall("Akb")] == ["100"], path
+                  assert ad.findtext("Vendor") == "Apple" and ad.findtext("GoodsType") == "Мобильные телефоны"
+                  assert ad.findtext("Condition") == "Б/у" and ad.findtext("BoxSealed") == "Да"
+                  ad_id = ad.findtext("Id")
+                  assert ad_id and ad_id not in ids, path
+                  ids.add(ad_id)
+                  ad.clear()
+              assert len(ids) == count, path
+              return ids
+
+
+          def update(source, target):
+              target.mkdir(parents=True, exist_ok=True)
+              all_ids = set()
+              staged = []
+              for name, (count, checksum) in EXPECTED.items():
+                  original = (source / name).read_bytes()
+                  assert sha256(original).hexdigest() == checksum, f"Source changed: {name}"
+                  assert original.count(ANCHOR) == count and b"<Akb" not in original, name
+                  updated = original.replace(ANCHOR, ANCHOR + VALUE)
+                  assert len(updated) < 100_000_000 and updated.count(VALUE) == count
+                  assert updated.replace(VALUE, b"") == original
+                  temp_path = target / f"{name}.staged"
+                  temp_path.write_bytes(updated)
+                  ids = verify_ids(temp_path, count)
+                  assert not all_ids.intersection(ids), f"Duplicate IDs in {name}"
+                  all_ids.update(ids)
+                  staged.append((temp_path, target / name))
+                  print(f"{name}: {count} ads, {len(updated)} bytes, SHA-256 {sha256(updated).hexdigest()}", flush=True)
+
+              for temp_path, destination in staged:
+                  temp_path.replace(destination)
+              print(f"Verified the only change in both files is Akb=100 in {len(all_ids)} listings.", flush=True)
+
+
+          if __name__ == "__main__":
+              update(Path(sys.argv[1]), Path(sys.argv[2]))
+          PY
+      - name: Publish both existing XML files together
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- apm/feed1.xml apm/feed2.xml
+          git commit -m "Set the confirmed Apple Market battery health to 100 percent"
+          git push origin HEAD:apple-market-avito
