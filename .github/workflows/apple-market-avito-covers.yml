@@ -1,0 +1,130 @@
+name: Update Apple Market cover images
+
+on:
+  push:
+    branches: [apple-market-avito]
+    paths: [.github/workflows/apple-market-avito-covers.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch verified images and update only the photo links
+        shell: bash
+        env:
+          COVER_MANIFEST_SHA256: "774954b460cefb0ae92f8f4eb2134560dd09411a1897e824d3f377f8e3fc5794"
+          OLD_FEED1_SHA256: "953ef51a9cbeb040112e4f2f8021569dfe54df4c648b3c38b4701cf9a65f625e"
+          OLD_FEED2_SHA256: "38d402ee50c4c03e84818663fadf86fdf27f0fdddc0b7c42231577221b12080a"
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import hashlib
+          import json
+          from collections import Counter
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          from urllib.request import urlopen
+
+
+          GITHUB = b"https://raw.githubusercontent.com/voinkov20025-del/smartx-avito-feed/apple-market-avito/apm/"
+          STAGING = "https://apple-market-avito-photos.lacujer086.chatgpt.site/covers-v2/"
+          IMAGE = re.compile(rb'(<Image url=")' + re.escape(GITHUB) + rb'i/([0-9]{2})\.png(")')
+          AD = re.compile(rb"<Ad>.*?</Ad>", re.DOTALL)
+          EXPECTED_IDS = {f"{i:02}" for i in range(1, 94)}
+          UNCHANGED_IDS = {"03", "04", "05"}
+          EXPECTED_COUNTS = {"feed1.xml": 24840, "feed2.xml": 24918}
+          EXPECTED_SHARED = [b"01", b"02", b"03", b"04", b"05"]
+
+
+          def check_feed(original, name, counts):
+              patterns = IMAGE
+              references = Counter()
+              ad_count = 0
+              for ad in AD.finditer(original):
+                  ids = patterns.findall(ad[0])
+                  assert len(ids) == 6 and [number for _, number, _ in ids[1:]] == EXPECTED_SHARED, (name, ad_count)
+                  assert ids[0][1] not in EXPECTED_SHARED, (name, ad_count)
+                  references.update(number.decode() for _, number, _ in ids)
+                  ad_count += 1
+              assert ad_count == EXPECTED_COUNTS[name], (name, ad_count)
+              assert references == counts, (name, references - Counter(counts), Counter(counts) - references)
+
+
+          def update_feeds(feed_dir, local_assets=None):
+              if local_assets:
+                  manifest = (local_assets / "manifest.json").read_bytes()
+              else:
+                  with urlopen(STAGING + "manifest.json", timeout=30) as reply:
+                      assert reply.status == 200 and reply.geturl() == STAGING + "manifest.json"
+                      manifest = reply.read(100_001)
+              assert hashlib.sha256(manifest).hexdigest() == os.environ["COVER_MANIFEST_SHA256"]
+              manifest = json.loads(manifest)
+              assets = manifest["assets"]
+              assert set(assets) == EXPECTED_IDS - UNCHANGED_IDS
+              assert set(manifest["counts"]) == set(EXPECTED_COUNTS)
+
+              new_directory = feed_dir / "c"
+              new_directory.mkdir(exist_ok=True)
+
+              def download(item):
+                  number, expected = item
+                  name = f"{number}.jpg"
+                  if local_assets:
+                      image = (local_assets / name).read_bytes()
+                  else:
+                      with urlopen(STAGING + name, timeout=30) as reply:
+                          assert reply.status == 200 and reply.geturl() == STAGING + name
+                          assert reply.headers.get_content_type() == "image/jpeg"
+                          image = reply.read(375_001)
+                  assert image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9"), name
+                  assert len(image) == expected["bytes"] and hashlib.sha256(image).hexdigest() == expected["sha256"], name
+                  (new_directory / name).write_bytes(image)
+
+              with ThreadPoolExecutor(max_workers=10) as pool:
+                  list(pool.map(download, assets.items()))
+
+              new_image = re.compile(rb'(<Image url=")' + re.escape(GITHUB) + rb'c/([0-9]{2})\.jpg(")')
+              for name in EXPECTED_COUNTS:
+                  feed = feed_dir / name
+                  original = feed.read_bytes()
+                  expected_hash = os.environ["OLD_" + name.split(".")[0].upper() + "_SHA256"]
+                  assert hashlib.sha256(original).hexdigest() == expected_hash, f"Source changed: {name}"
+                  check_feed(original, name, manifest["counts"][name])
+
+                  def replace(m):
+                      if m[2].decode() in UNCHANGED_IDS:
+                          return m[0]
+                      return m[1] + GITHUB + b"c/" + m[2] + b".jpg" + m[3]
+
+                  updated, total = IMAGE.subn(replace, original)
+                  replaced = len(new_image.findall(updated))
+                  assert total == EXPECTED_COUNTS[name] * 6 and replaced == EXPECTED_COUNTS[name] * 3
+                  assert len(updated) == len(original) and len(updated) < 100_000_000
+                  restored = new_image.sub(lambda m: m[1] + GITHUB + b"i/" + m[2] + b".png" + m[3], updated)
+                  assert restored == original
+                  feed.write_bytes(updated)
+                  print(f"{name}: {EXPECTED_COUNTS[name]} ads; {replaced} image URLs replaced", flush=True)
+
+
+          if __name__ == "__main__":
+              update_feeds(
+                  Path(os.getenv("APPLE_FEED_DIR", "apm")),
+                  Path(os.environ["APPLE_LOCAL_ASSETS"]) if "APPLE_LOCAL_ASSETS" in os.environ else None,
+              )
+          PY
+      - name: Publish both existing feeds and their images together
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- apm/c apm/feed1.xml apm/feed2.xml
+          git commit -m "Update Apple Market covers for the existing listings"
+          git push origin HEAD:apple-market-avito
